@@ -1,0 +1,1391 @@
+diff --git a/vesuvius/src/vesuvius/ink_detection/config.py b/vesuvius/src/vesuvius/ink_detection/config.py
+index fc7b29e..a81ce43 100644
+--- a/vesuvius/src/vesuvius/ink_detection/config.py
++++ b/vesuvius/src/vesuvius/ink_detection/config.py
+@@ -1139,6 +1139,56 @@ def _normalize_model_config(canonical: dict[str, Any]) -> dict[str, Any]:
+     return model_config
+ 
+ 
++def _inference_config_parts(canonical: Mapping[str, Any]):
++    """Validate settings actually required to reconstruct a model at inference."""
++    data = InkDataConfig.from_mapping(canonical)
++    model = InkModelConfig.from_mapping(canonical)
++    raw_targets = canonical.get("targets")
++    if not isinstance(raw_targets, Mapping) or not raw_targets:
++        raise ValueError("targets must be a non-empty object containing 'ink'")
++    unknown_targets = [str(name) for name in raw_targets if str(name) != "ink"]
++    if unknown_targets:
++        raise ValueError(
++            f"Unsupported target {unknown_targets[0]!r}; expected 'ink'"
++        )
++    targets = _FrozenMapping(
++        {
++            "ink": TargetConfig.from_mapping(
++                raw_targets["ink"],
++                model_config=canonical.get("model_config") or {},
++            )
++        }
++    )
++    return data, model, targets
++
++
++@dataclass(frozen=True)
++class InkInferenceConfig:
++    """Immutable authored metadata plus inference-only typed views.
++
++    Never fabricates or replaces a training loss. Training must continue to
++    construct InkConfig, which strictly validates the configured objective.
++    """
++
++    data: InkDataConfig
++    model: InkModelConfig
++    targets: Mapping[str, TargetConfig]
++    _canonical: Mapping[str, Any] = field(repr=False)
++
++    @classmethod
++    def from_mapping(cls, authored: Mapping[str, Any]) -> "InkInferenceConfig":
++        if not isinstance(authored, Mapping):
++            raise TypeError("ink config must be an object")
++        canonical = deepcopy(dict(authored))
++        data, model, targets = _inference_config_parts(canonical)
++        return cls(data, model, targets, _FrozenMapping({
++            str(key): _freeze_json(value) for key, value in canonical.items()
++        }))
++
++    def to_mapping(self) -> dict[str, Any]:
++        return _thaw_json(self._canonical)
++
++
+ @dataclass(frozen=True)
+ class InkConfig:
+     """Canonical checkpoint mapping with typed data, model, target, and loss views."""
+@@ -1160,24 +1210,7 @@ class InkConfig:
+     def _from_canonical_mapping(
+         cls, canonical: Mapping[str, Any]
+     ) -> "InkConfig":
+-        data = InkDataConfig.from_mapping(canonical)
+-        model = InkModelConfig.from_mapping(canonical)
+-        raw_targets = canonical.get("targets")
+-        if not isinstance(raw_targets, Mapping) or not raw_targets:
+-            raise ValueError("targets must be a non-empty object containing 'ink'")
+-        unknown_targets = [str(name) for name in raw_targets if str(name) != "ink"]
+-        if unknown_targets:
+-            raise ValueError(
+-                f"Unsupported target {unknown_targets[0]!r}; expected 'ink'"
+-            )
+-        targets = _FrozenMapping(
+-            {
+-                "ink": TargetConfig.from_mapping(
+-                    raw_targets["ink"],
+-                    model_config=canonical.get("model_config") or {},
+-                )
+-            }
+-        )
++        data, model, targets = _inference_config_parts(canonical)
+         return cls(
+             data=data,
+             model=model,
+diff --git a/vesuvius/src/vesuvius/ink_detection/data/lineage.py b/vesuvius/src/vesuvius/ink_detection/data/lineage.py
+new file mode 100644
+index 0000000..12c0758
+--- /dev/null
++++ b/vesuvius/src/vesuvius/ink_detection/data/lineage.py
+@@ -0,0 +1,337 @@
++"""Conservative Reader training ancestry and inference provenance.
++
++This records declared exposure, not independently authenticated labels. Missing
++ancestor/teacher records remain unknown. Shifted-window inference does not change
++training ancestry. See Villa #3229 (GDSALex/read-or-recall) for the diagnostic.
++"""
++from __future__ import annotations
++
++from collections.abc import Mapping, Sequence
++from pathlib import Path, PurePosixPath
++import hashlib
++import json
++import os
++import re
++import tempfile
++from urllib.parse import unquote, urlsplit
++
++SCHEMA = 'vesuvius.reader.lineage/v1'
++MAP_SCHEMA = 'vesuvius.reader.map-provenance/v1'
++_SC = re.compile(r'(?:pherc[. _-]*)?(?:(\d{1,5})([a-z][a-z0-9]*)?|paris[0-9]+(?:fr[0-9]+)?)$', re.I)
++_SHA = re.compile(r'[0-9a-f]{64}$')
++
++def scroll_key(value):
++    if not isinstance(value, str): return None
++    t=value.strip().lower().replace(' ', '')
++    if t.startswith('pherc'): t=t[5:].lstrip('._-')
++    m=_SC.fullmatch(t)
++    if m is None: return None
++    if m.group(1): return str(int(m.group(1))).zfill(4)+(m.group(2) or '')
++    return t
++
++
++def segment_key(value):
++    if not isinstance(value,str):return None
++    v=value.strip().lower()
++    return v if v and not any(c in v for c in '/\\:') else None
++
++
++def segment_alias(value):
++    """Only known archive naming suffixes; do not merge `--4_b2` with other parts."""
++    v=segment_key(value)
++    if v is None:return None
++    # These are names seen in checkpoint manifests, not a proof of physical alias.
++    m=re.match(r'^(\d{14})(?:-tifxyz|-auto_(?:grown|trace)_\d{14,17}(?:_inp_hr|_fl)?|-z_dbg_gen_\d+(?:_inp_hr)?)$',v)
++    return m.group(1) if m else v
++
++
++def source_identity(input_path, declared_scroll=None, declared_segment=None):
++    """Recognize public path identifiers; local declarations remain declarations."""
++    raw=str(input_path);parsed=urlsplit(raw.replace('\\','/'));path=unquote(parsed.path if parsed.scheme and parsed.netloc else raw.replace('\\','/'))
++    parts=[p for p in path.split('/') if p]
++    seen=[]
++    for i,part in enumerate(parts[:-2]):
++        if part.lower().startswith('pherc') and parts[i+1].lower()=='segments':
++            sc=scroll_key(part);seg=segment_key(parts[i+2]);
++            if sc and seg:seen.append((sc,seg))
++    if len(set(seen))>1:raise ValueError('Ambiguous source path identities')
++    inferred=seen[0] if seen else (None,None)
++    declared=(scroll_key(declared_scroll),segment_key(declared_segment))
++    if declared_scroll is not None and declared[0] is None:raise ValueError('Invalid source scroll declaration')
++    if declared_segment is not None and declared[1] is None:raise ValueError('Invalid source segment declaration')
++    for a,b in zip(inferred,declared):
++        if a and b and a!=b:raise ValueError('Declared source identity conflicts with path')
++    sc=inferred[0] or declared[0];seg=inferred[1] or declared[1]
++    if inferred[0]:origin='path_identifier'
++    elif declared[0]:origin='caller_declaration'
++    else:origin='unknown'
++    return {'scroll':sc,'segment':seg,'identity_source':origin}
++
++
++def _dataset_records(config):
++    """Declared train and unlabeled image sources, not validation-only datasets."""
++    if not isinstance(config,Mapping):return [],['missing_config']
++    records=[];unknown=[]
++    for bucket in ['datasets','unlabeled_datasets']:
++        raw=config.get(bucket,[])
++        if not isinstance(raw,(list,tuple)):unknown.append('invalid_'+bucket);continue
++        for i,source in enumerate(raw):
++            if not isinstance(source,Mapping):unknown.append(f'{bucket}[{i}] invalid');continue
++            split=source.get('split','train')
++            if bucket=='datasets' and split=='validation':continue
++            if split!='train':unknown.append(f'{bucket}[{i}] unknown_split')
++            sc=scroll_key(source.get('sampling_scroll'))
++            if sc is None:unknown.append(f'{bucket}[{i}] missing_scroll');continue
++            ids=source.get('segments') or source.get('segment_names') or []
++            physical=source.get('sampling_physical_segment_keys') or {}
++            representations=source.get('surface_volume_paths') or {}
++            if not all(isinstance(v,Mapping) for v in [physical,representations]) or not isinstance(ids,(list,tuple)):unknown.append(f'{bucket}[{i}] invalid_segments');continue
++            # Entire scroll remains exposed even if individual segments aren't named.
++            names=set(); aliases=set()
++            for k in list(ids)+list(physical)+list(representations):
++                k=segment_key(k)
++                if k:names.add(k)
++            for p in physical.values():
++                if not isinstance(p,str) or ':' not in p:continue
++                ps,pid=p.split(':',1)
++                if scroll_key(ps)!=sc:unknown.append(f'{bucket}[{i}] contradictory_physical_scroll');continue
++                key=segment_key(pid)
++                if key:names.add(key)
++            for name in names:
++                alias=segment_alias(name)
++                if alias and alias!=name:aliases.add(alias)
++            records.append({'scroll':sc,'segments':sorted(names),'possible_aliases':sorted(aliases),'role':bucket})
++    if not records:unknown.append('no_declared_training_scrolls')
++    return records,unknown
++
++
++def _clean_record(raw):
++    if not isinstance(raw,Mapping):raise ValueError('Invalid lineage exposure record')
++    sc=scroll_key(raw.get('scroll'))
++    if sc is None:raise ValueError('Invalid lineage scroll')
++    ids=raw.get('segments',[]);aliases=raw.get('possible_aliases',[])
++    if not isinstance(ids,(list,tuple)) or not isinstance(aliases,(list,tuple)) or any(segment_key(v) is None for v in [*ids,*aliases]):raise ValueError('Invalid lineage segment')
++    return {'scroll':sc,'segments':sorted(set(segment_key(v) for v in ids)),'possible_aliases':sorted(set(segment_key(v) for v in aliases)),'role':str(raw.get('role','inherited'))}
++
++
++def _merge_records(records):
++    merged={}
++    for raw in records:
++        row=_clean_record(raw);key=row['scroll'];entry=merged.setdefault(key,{'scroll':key,'segments':set(),'possible_aliases':set(),'roles':set()})
++        entry['segments'].update(row['segments']);entry['possible_aliases'].update(row['possible_aliases']);entry['roles'].update(row['role'].split(','))
++    return [{'scroll':k,'segments':sorted(v['segments']),'possible_aliases':sorted(v['possible_aliases']),'role':','.join(sorted(v['roles']))} for k,v in sorted(merged.items())]
++
++
++def extract_lineage(payload):
++    """Legacy configs expose known train surfaces but cannot prove parent closure."""
++    if not isinstance(payload,Mapping):return {'schema':SCHEMA,'complete':False,'exposures':[],'unknown':['missing_payload'],'parents':[]}
++    current,missing=_dataset_records(payload.get('config'))
++    stored=payload.get('reader_lineage')
++    if not isinstance(stored,Mapping) or stored.get('schema')!=SCHEMA:
++        return {'schema':SCHEMA,'complete':False,'exposures':_merge_records(current),'unknown':sorted(set(missing+['legacy_checkpoint_no_transitive_lineage'])),'parents':[]}
++    try:
++        inherited=stored['exposures'];u=stored['unknown'];parents=stored['parents'];complete=stored['complete']
++        if not isinstance(inherited,list) or not isinstance(u,list) or not all(isinstance(x,str) for x in u) or not isinstance(parents,list) or not all(isinstance(p,Mapping) and _SHA.fullmatch(str(p.get('sha256',''))) and isinstance(p.get('complete'),bool) for p in parents) or not isinstance(complete,bool):raise ValueError('invalid stored schema')
++        exposures=_merge_records([*inherited,*current]);missing=[*missing,*u]
++        config=payload.get('config') or {}
++        if not isinstance(config,Mapping):raise ValueError('invalid current config')
++        if config.get('checkpoint') and not any(p.get('kind')=='initial_or_resumed_weights' for p in parents):missing.append('declared_parent_missing_from_lineage')
++        dynamic=config.get('dynamic_label') or {}
++        if isinstance(dynamic,Mapping) and dynamic.get('enabled') and not any(p.get('kind')=='dynamic_label_teacher' for p in parents):missing.append('declared_dynamic_teacher_missing_from_lineage')
++        if not complete or any(not p['complete'] for p in parents):missing.append('incomplete_ancestor')
++        return {'schema':SCHEMA,'complete':complete and not missing,'exposures':exposures,'unknown':sorted(set(missing)),'parents':parents}
++    except (KeyError,ValueError,TypeError):
++        return {'schema':SCHEMA,'complete':False,'exposures':_merge_records(current),'unknown':sorted(set(missing+['malformed_stored_lineage'])),'parents':[]}
++
++
++def sha256_file(path):
++    h=hashlib.sha256()
++    with Path(path).open('rb') as f:
++        for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
++    return h.hexdigest()
++
++
++def checkpoint_lineage(path,payload=None):
++    """Safely inspect tensor-only checkpoint payload. No fallback to pickle execution."""
++    try:
++        if payload is None:
++            import torch
++            payload=torch.load(str(path),map_location='cpu',weights_only=True)
++        lineage=extract_lineage(payload)
++    except Exception:
++        lineage={'schema':SCHEMA,'complete':False,'exposures':[],'unknown':['checkpoint_metadata_unreadable_safely'],'parents':[]}
++    try: digest=sha256_file(path)
++    except OSError:
++        digest=None; lineage={**lineage,'complete':False,'unknown':[*lineage['unknown'],'checkpoint_file_unavailable']}
++    return {'sha256':digest,'lineage':lineage}
++
++
++def exposure_status(lineage, identity):
++    sc=identity.get('scroll');seg=identity.get('segment')
++    if sc is None:return 'unknown_source_identity'
++    for entry in lineage['exposures']:
++        if entry['scroll']==sc:
++            if entry.get('role')=='validation_model_selection':return 'declared_model_selection_scroll'
++            if seg in entry['segments']:return 'declared_training_segment'
++            if seg and (seg in entry['possible_aliases'] or segment_alias(seg) in entry['segments'] or segment_alias(seg) in entry['possible_aliases']):return 'possible_training_alias'
++            return 'declared_training_scroll'
++    return 'not_in_complete_declared_lineage' if lineage['complete'] else 'unlisted_incomplete_lineage'
++
++
++def guard_model_lineages(entries, identity, policy):
++    """For ensembles use the union; all members must clear strict mode."""
++    if policy not in ('tag','heldout','off'):raise ValueError('Invalid provenance policy')
++    states=[exposure_status(e['lineage'],identity) for e in entries]
++    allowed=bool(states) and all(s=='not_in_complete_declared_lineage' for s in states)
++    if policy=='heldout' and not allowed:raise ValueError(f'Cannot certify held-out-only inference from recorded lineage: {states}')
++    return {'source':identity,'models':[{'sha256':e['sha256'],'status':s,'lineage_complete':e['lineage']['complete'],'unknown_reasons':e['lineage']['unknown'],'lineage':e['lineage']} for e,s in zip(entries,states)],'eligible_by_declared_lineage':allowed,'policy':policy}
++
++
++def build_training_lineage(config, dependencies, *, attested_sources=False):
++    current,issues=_dataset_records(config);parents=[];records=list(current)
++    # The current dataset manifest cannot identify all offline pseudo-label ancestry.
++    if not attested_sources:issues.append('label_sources_not_attested')
++    for dep in dependencies:
++        if not isinstance(dep,Mapping) or not _SHA.fullmatch(str(dep.get('sha256',''))):issues.append('invalid_dependency');continue
++        line=dep['lineage'];records.extend(line['exposures']);parents.append({'sha256':dep['sha256'],'complete':line['complete'],'kind':str(dep.get('kind','weights_or_teacher'))})
++        if not line['complete']:issues.append('incomplete_ancestor_or_teacher')
++    return {'schema':SCHEMA,'complete':not issues,'exposures':_merge_records(records),'unknown':sorted(set(issues)),'parents':parents}
++
++
++def checkpoint_with_validation_exposure(lineage,config):
++    """A saved model can have been selected on validation: descendants cannot
++    call those scrolls independent. Conservative even before first validation.
++    Current-run preflight uses pre-selection lineage; checkpoint stores this.
++    """
++    records=list(lineage['exposures']);unknown=list(lineage['unknown'])
++    for source in config.get('datasets',[]):
++        if not isinstance(source, Mapping) or source.get('split')!='validation':continue
++        sc=scroll_key(source.get('sampling_scroll'))
++        if sc is None:unknown.append('unknown_validation_selection_scroll');continue
++        ids=source.get('segments') or source.get('segment_names') or []
++        records.append({'scroll':sc,'segments':[v for v in ids if segment_key(v)],'role':'validation_model_selection'})
++    return {**lineage,'complete':lineage['complete'] and not unknown,'exposures':_merge_records(records),'unknown':sorted(set(unknown))}
++
++
++def check_heldout_lineage(config,lineage,policy='strict'):
++    if policy not in ('strict','warn'):raise ValueError('heldout_lineage_policy must be strict or warn')
++    held=[]
++    for source in config.get('datasets',[]):
++        if isinstance(source,Mapping) and source.get('split')=='validation':held.append(scroll_key(source.get('sampling_scroll')))
++    if not held:return {'requested':False,'eligible_by_declared_lineage':False,'states':[],'policy':policy}
++    states=[{'scroll':s,'status':exposure_status(lineage,{'scroll':s,'segment':None})} for s in held]
++    allowed=all(x['status']=='not_in_complete_declared_lineage' for x in states)
++    report={'requested':True,'eligible_by_declared_lineage':allowed,'states':states,'policy':policy,'unknown_reasons':lineage['unknown']}
++    if policy=='strict' and not allowed:raise ValueError(f'Whole-scroll held-out validation cannot be certified from training ancestry: {states}; unknown={lineage["unknown"]}. Use heldout_lineage_policy=warn only for explicitly non-certified metrics.')
++    return report
++
++
++def asset_sha256(path):
++    """File SHA or canonical hash over a local Zarr tree, excluding sibling sidecar."""
++    path=Path(path)
++    if path.is_symlink():raise ValueError('Provenance asset cannot be a symbolic link')
++    if path.is_file():return sha256_file(path)
++    if not path.is_dir():raise FileNotFoundError(path)
++    h=hashlib.sha256();h.update(b'vesuvius.zarr-tree/v1\0')
++    files=[]
++    for child in path.rglob('*'):
++        if child.is_symlink():raise ValueError('Provenance tree contains a symbolic link')
++        if child.is_file():files.append(child)
++    for child in sorted(files,key=lambda p:p.relative_to(path).as_posix()):
++        name=child.relative_to(path).as_posix().encode();h.update(len(name).to_bytes(8,'big'));h.update(name);h.update(bytes.fromhex(sha256_file(child)))
++    return h.hexdigest()
++
++
++def provenance_path(output):return Path(str(output)+'.provenance.json')
++
++
++def write_map_provenance(output,decision,contract):
++    """Bind sidecar to exact TIFF bytes. A missing/stale sidecar is never eligible."""
++    output=Path(output);dest=provenance_path(output)
++    record={'schema':MAP_SCHEMA,'output_sha256':asset_sha256(output),'decision':decision,'contract':contract}
++    with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=dest.parent,prefix=dest.name+'.',suffix='.partial',delete=False) as f:
++        temporary=Path(f.name);json.dump(record,f,sort_keys=True,indent=2);f.write('\n')
++    try:os.replace(temporary,dest)
++    finally:temporary.unlink(missing_ok=True)
++    return record
++
++
++def read_map_provenance(output,*,require_heldout=False):
++    output=Path(output);record=json.loads(provenance_path(output).read_text())
++    if record.get('schema')!=MAP_SCHEMA or record.get('output_sha256')!=asset_sha256(output):raise ValueError('Missing or stale map provenance')
++    decision=record.get('decision',{});models=decision.get('models',[])
++    if not isinstance(models,list) or not models:raise ValueError('Missing model ancestry')
++    identity = decision.get('source') or {}
++    if identity.get('scroll') is not None and scroll_key(identity['scroll'])!=identity['scroll']:raise ValueError('Noncanonical source scroll identity')
++    if identity.get('segment') is not None and segment_key(identity['segment'])!=identity['segment']:raise ValueError('Noncanonical source segment identity')
++    entries=[]
++    for model in models:
++        if not isinstance(model,Mapping) or not _SHA.fullmatch(str(model.get('sha256',''))):raise ValueError('Invalid model identity')
++        line=model.get('lineage')
++        if not isinstance(line,Mapping) or line.get('schema')!=SCHEMA or not isinstance(line.get('complete'),bool) or not isinstance(line.get('unknown'),list) or not isinstance(line.get('parents'),list) or not isinstance(line.get('exposures'),list):raise ValueError('Malformed map lineage')
++        if line['complete'] and (line['unknown'] or any(not p.get('complete',False) for p in line['parents'])):raise ValueError('Contradictory lineage completeness')
++        _merge_records(line['exposures'])
++        if exposure_status(line,identity)!=model.get('status') or line['complete']!=model.get('lineage_complete'):raise ValueError('Inconsistent map exposure verdict')
++        entries.append({'sha256':model['sha256'],'lineage':line})
++    recomputed=guard_model_lineages(entries,identity,'tag')
++    if recomputed['eligible_by_declared_lineage']!=decision.get('eligible_by_declared_lineage'):raise ValueError('Inconsistent map eligibility')
++    if require_heldout and not recomputed['eligible_by_declared_lineage']:raise ValueError('Map not eligible for held-out-only use')
++    return record
++
++
++def converted_label_provenance(output, source_record, conversion_contract):
++    """Bind actual converted local label bytes to the validated source map verdict."""
++    return write_map_provenance(output,source_record['decision'],{
++        'kind':'converted_label_zarr','source_map_sha256':source_record['output_sha256'],
++        'source_contract':source_record['contract'],'conversion':conversion_contract,
++    })
++
++
++def map_dependencies(record, *, validation=False):
++    """Teacher ancestry + exact derived-map identity. Validation maps are not
++    independent human ground truth; keep their model-derived status explicit.
++    """
++    result=[{'sha256':m['sha256'],'lineage':m['lineage'],'kind':'selected_validation_teacher' if validation else 'selected_label_map_teacher'} for m in record['decision']['models']]
++    source=record['decision']['source'];sc=source.get('scroll');seg=source.get('segment')
++    result.append({'sha256':record['output_sha256'],'kind':'selected_validation_label' if validation else 'selected_label_map_source','lineage':{
++        'schema':SCHEMA,'complete':bool(sc) and not validation,
++        'exposures':[{'scroll':sc,'segments':[seg] if seg else [],'role':'pseudo_label_source'}] if sc and not validation else [],
++        'unknown':['validation_labels_are_model_generated'] if validation else ([] if sc else ['unknown_pseudo_label_source']), 'parents':[]}})
++    return result
++
++
++def selected_label_dependencies(segments, *, require_unseen=False):
++    """Actually selected label assets, not only caller-provided precursor paths.
++    A legacy label without sidecar is not inferred to be manual or safe.
++    """
++    dependencies=[];seen=set();count=0
++    for segment in segments:
++        path=segment.inklabels
++        if path is None or not provenance_path(path).exists():continue
++        key=(str(Path(path).resolve()),segment.source.split)
++        if key in seen:continue
++        seen.add(key)
++        record=read_map_provenance(path,require_heldout=require_unseen)
++        identity=record['decision']['source'];declared=scroll_key(segment.source.sampling_scroll)
++        if declared and identity.get('scroll') and declared!=identity['scroll']:
++            raise ValueError(f'Selected label asset provenance belongs to another scroll: {path}')
++        observed=identity.get('segment');selected=segment_key(getattr(segment,'segment_name',None))
++        physical=getattr(segment.source,'sampling_physical_segment_keys',{}) or {}
++        aliases={selected}
++        pkey=physical.get(getattr(segment,'segment_name',''))
++        if isinstance(pkey,str) and ':' in pkey:aliases.add(segment_key(pkey.split(':',1)[1]))
++        aliases={a for a in aliases if a is not None}
++        if observed and aliases and not (observed in aliases or segment_alias(observed) in {segment_alias(a) for a in aliases}):
++            if require_unseen:raise ValueError(f'Selected label segment provenance cannot be matched: {path}')
++            dependencies.append({'sha256':record['output_sha256'],'kind':'unverified_segment_mapping', 'lineage':{'schema':SCHEMA,'complete':False,'exposures':[],'unknown':['selected_map_segment_not_verified'],'parents':[]}})
++        dependencies.extend(map_dependencies(record,validation=segment.source.split=='validation'));count+=1
++    return dependencies,count
++
++
++def extend_training_lineage(lineage, dependencies):
++    records=list(lineage['exposures']);parents=list(lineage['parents']);unknown=list(lineage['unknown'])
++    for dep in dependencies:
++        p=dep['lineage'];records.extend(p['exposures']);parent={'sha256':dep['sha256'],'complete':p['complete'],'kind':str(dep['kind'])}
++        if parent not in parents:parents.append(parent)
++        if not p['complete']:unknown.extend(p['unknown'] or ['incomplete_selected_label_ancestor'])
++    return {**lineage,'complete':lineage['complete'] and not unknown,'exposures':_merge_records(records),'parents':parents,'unknown':sorted(set(unknown))}
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/infer.py b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+index 30d7b8f..c9193f0 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+@@ -3,6 +3,10 @@
+ from __future__ import annotations
+ 
+ from vesuvius.ink_detection.data.normalization import normalize_image
++from vesuvius.ink_detection.data.lineage import (
++    checkpoint_lineage, guard_model_lineages, provenance_path,
++    read_map_provenance, source_identity, write_map_provenance, sha256_file,
++)
+ 
+ import argparse
+ import json
+@@ -28,21 +32,17 @@ from torch import nn
+ from torch.utils.data import DataLoader, Dataset
+ from vc_reader.reader import ZarrWriter
+ 
+-from vesuvius.ink_detection.models.checkpoint import (
+-    load_checkpoint,
+-    select_inference_weights,
++from vesuvius.ink_detection.config import NormalizationConfig
++from vesuvius.ink_detection.inference.model_loading import (
++    ConfiguredModel, flat_preprocessing_from_config, load_flat_inference_state, configure_single_model,
+ )
+-from vesuvius.ink_detection.config import InkConfig, NormalizationConfig
+ from vesuvius.ink_detection.inference.inference_runtime import (
+     DEVICE_CHOICES,
+-    TargetModel,
+     flip_spatial,
+     iter_mirror_axes,
+     parse_gpu_ids,
+     prepare_model_for_inference,
+-    resolve_amp_dtype,
+ )
+-from vesuvius.ink_detection.models.model import make_model
+ from vesuvius.ink_detection.volume_io import (
+     open_volume,
+     open_volume_root,
+@@ -75,40 +75,6 @@ class ChunkKey:
+     col: int
+ 
+ 
+-@dataclass(frozen=True)
+-class ConfiguredModel:
+-    """The checkpoint-derived flat model and preprocessing contract."""
+-
+-    model: nn.Module
+-    patch_size: int
+-    input_depth: int
+-    preprocessing: str
+-    amp_dtype: torch.dtype | None
+-
+-
+-def flat_preprocessing_from_config(config: NormalizationConfig) -> str:
+-    """Map training normalization settings to flat-inference preprocessing."""
+-
+-    if config.mode == "robust_mad":
+-        percentiles = (config.percentile_lower, config.percentile_upper)
+-        if percentiles != (1.0, 99.0):
+-            raise ValueError(
+-                "Flat inference supports robust_mad only with "
+-                "percentile_lower=1 and percentile_upper=99, got "
+-                f"{percentiles!r}"
+-            )
+-        return "tifxyz_robust"
+-    if config.mode == "divide":
+-        if config.divisor != 255.0:
+-            raise ValueError(
+-                "Flat inference divide preprocessing requires divisor=255, "
+-                f"got {config.divisor!r}"
+-            )
+-        return "divide_255"
+-    raise ValueError(
+-        "Flat inference does not support image_normalization mode "
+-        f"{config.mode!r}"
+-    )
+ 
+ 
+ def normalize_flat_patch(
+@@ -1089,16 +1055,6 @@ def load_grayscale_mask(path: Path, target_shape: tuple[int, int]) -> np.ndarray
+     return output
+ 
+ 
+-def load_flat_inference_state(
+-    model: nn.Module, state: Mapping[str, Any]
+-):
+-    """Load a flat inference state permissively after uniform DDP unwrapping."""
+-
+-    if state and all(str(key).startswith("module.") for key in state):
+-        state = {
+-            str(key)[len("module.") :]: value for key, value in state.items()
+-        }
+-    return model.load_state_dict(state, strict=False)
+ 
+ 
+ class ProbabilityMeanEnsemble(nn.Module):
+@@ -1178,52 +1134,6 @@ def configure_model(args: argparse.Namespace) -> ConfiguredModel:
+     )
+ 
+ 
+-def configure_single_model(
+-    checkpoint: Path, *, amp_dtype: str
+-) -> ConfiguredModel:
+-    """Rebuild one strict flat model and preprocessing contract from checkpoint."""
+-
+-    payload = load_checkpoint(checkpoint)
+-    if not isinstance(payload, Mapping) or not isinstance(
+-        payload.get("config"), Mapping
+-    ):
+-        raise ValueError(
+-            f"Inference checkpoint {str(checkpoint)!r} requires a config mapping"
+-        )
+-    config = InkConfig.from_mapping(payload["config"])
+-    if config.data.mode != "flat":
+-        raise ValueError(
+-            f"Flat inference requires checkpoint mode='flat', got {config.data.mode!r}"
+-        )
+-    selected_state, state = select_inference_weights(
+-        payload, source=checkpoint
+-    )
+-    base_model = make_model(config)
+-    incompatibility = load_flat_inference_state(base_model, state)
+-    LOGGER.info(
+-        "Loaded %s weights from %s (missing_keys=%d unexpected_keys=%d)",
+-        selected_state,
+-        checkpoint,
+-        len(incompatibility.missing_keys),
+-        len(incompatibility.unexpected_keys),
+-    )
+-    base_model.eval()
+-    crop_z, crop_y, crop_x = config.model.crop_size
+-    if crop_y != crop_x:
+-        raise ValueError(
+-            f"Flat inference requires square Y/X patches, got {config.model.crop_size!r}"
+-        )
+-    model = TargetModel(
+-        base_model,
+-        input_pad_depth_to=config.model.input_pad_depth_to,
+-    ).eval()
+-    return ConfiguredModel(
+-        model=model,
+-        patch_size=crop_y,
+-        input_depth=crop_z,
+-        preprocessing=flat_preprocessing_from_config(config.data.normalization),
+-        amp_dtype=resolve_amp_dtype(amp_dtype, payload, checkpoint),
+-    )
+ 
+ 
+ def _volume_axes(array: Any) -> tuple[bool, int, int, int, int, int]:
+@@ -1252,6 +1162,16 @@ def infer_single_zarr(
+ ) -> None:
+     """Run one direction over one surface-volume input and replace a TIFF."""
+ 
++    policy = getattr(args, "provenance_policy", "off")
++    provenance_decision = None
++    if policy != "off":
++        identity = source_identity(input_zarr, getattr(args, "source_scroll", None),
++                                   getattr(args, "source_segment", None))
++        entries = getattr(args, "_reader_lineages", None)
++        if entries is None:
++            entries = [checkpoint_lineage(path) for path in resolve_checkpoint_paths(args)]
++        provenance_decision = guard_model_lineages(entries, identity, policy)
++        LOGGER.info("Reader provenance: %s", [m['status'] for m in provenance_decision['models']])
+     root = open_volume_root(input_zarr)
+     resolution = "0" if hasattr(root, "shape") else str(args.resolution)
+     volume = select_volume_level(root, resolution, source=str(input_zarr))
+@@ -1452,12 +1372,23 @@ def infer_single_zarr(
+         # An overwritten full-frame image must not inherit a previous ROI's frame.
+         # Invalidate the old metadata before replacing its associated image.
+         metadata_path.unlink(missing_ok=True)
++        # Invalidate any previous provenance before replacing its TIFF, even
++        # when tagging is explicitly disabled. Never attach a stale verdict.
++        provenance_path(output_tiff).unlink(missing_ok=True)
+         write_output_tiff(
+             probability_sum,
+             weight_sum,
+             output_tiff,
+             tile_shape,
+         )
++        if provenance_decision is not None:
++            write_map_provenance(output_tiff, provenance_decision, {
++                "input_locator": (urlparse(str(input_zarr))._replace(query="",fragment="",netloc=urlparse(str(input_zarr)).hostname or "").geturl() if _is_url(input_zarr) else Path(input_zarr).name),
++                "input_resolution": resolution, "parent_shape_yx": [height, width],
++                "output_bounds_yx": list(output_bounds), "patch_size": patch_size,
++                "stride": stride, "blend_mode": blend_mode, "direction": layer_direction,
++                "layer_indices": layer_indices.tolist(), "tta_mirror": bool(args.tta_mirror),
++            })
+         if roi_bounds is not None:
+             metadata_path.write_text(json.dumps({
+                 "input": str(input_zarr), "input_resolution": resolution,
+@@ -1553,6 +1484,9 @@ def infer_folder(
+             LOGGER.warning("Skipping %s: %s", segment_dir, exc)
+             skipped_count += 1
+             continue
++        segment_args=argparse.Namespace(**vars(args))
++        if getattr(args,'source_segment',None) is None:
++            segment_args.source_segment=segment_dir.name
+         for direction in resolve_run_directions(args.direction):
+             name_prefix = (
+                 f"{prefix}{segment_dir.name}_{checkpoint_stem}_{direction}_"
+@@ -1564,6 +1498,16 @@ def infer_folder(
+                 else None
+             )
+             if existing is not None:
++                if getattr(args, "provenance_policy", "off") == "heldout":
++                    # Reject stale or unrelated provenance instead of reporting
++                    # a non-certified existing map as a successful held-out run.
++                    identity = source_identity(input_zarr, getattr(segment_args, "source_scroll", None), getattr(segment_args,"source_segment",None))
++                    decision = guard_model_lineages(args._reader_lineages, identity, "heldout")
++                    record = read_map_provenance(existing, require_heldout=True)
++                    if (record['decision']['source'] != identity or
++                        [m['sha256'] for m in record['decision']['models']] !=
++                        [m['sha256'] for m in decision['models']]):
++                        raise ValueError(f'Existing map has different provenance: {existing}')
+                 LOGGER.info(
+                     "Skipping segment=%s direction=%s — already have %s",
+                     segment_dir.name,
+@@ -1573,7 +1517,7 @@ def infer_folder(
+                 skipped_count += 1
+                 continue
+             infer_single_zarr(
+-                args=args,
++                args=segment_args,
+                 input_zarr=input_zarr,
+                 configured_model=configured_model,
+                 device=device,
+@@ -1616,6 +1560,8 @@ def normalize_inference_paths(args: argparse.Namespace) -> argparse.Namespace:
+             "Checkpoint is required as a positional or --checkpoint-path"
+         )
+     if args.folder is not None:
++        if getattr(args,"source_segment",None) is not None:
++            raise ValueError("--source-segment is supported for single input only")
+         if args.output_tiff is not None:
+             raise ValueError("output_tiff is forbidden with --folder")
+     elif args.input_zarr is None or args.output_tiff is None:
+@@ -1649,6 +1595,10 @@ def parse_args(argv: Sequence[str] | None = None):
+     )
+     parser.add_argument("--output-prefix", default="")
+     parser.add_argument("--mask-path", type=Path)
++    parser.add_argument("--provenance-policy", choices=("tag", "heldout", "off"), default="tag",
++                        help="Tag model ancestry in TIFF sidecar (default), refuse exposed or unknown lineage for heldout-only, or disable tagging.")
++    parser.add_argument("--source-scroll", help="Declare physical PHerc scroll ID when local paths lack it; not an authenticated identity.")
++    parser.add_argument("--source-segment", help="Declare physical segment ID when local paths lack it; conflicts with path rejected.")
+     parser.add_argument(
+         "--roi", nargs=4, type=int,
+         metavar=("ROW_START", "ROW_STOP", "COL_START", "COL_STOP"),
+@@ -1750,7 +1700,17 @@ def main(argv: Sequence[str] | None = None) -> int:
+     )
+     if hasattr(torch, "set_float32_matmul_precision"):
+         torch.set_float32_matmul_precision("high")
++    args._reader_lineages = []
++    if args.provenance_policy != "off":
++        args._reader_lineages = [checkpoint_lineage(path) for path in resolve_checkpoint_paths(args)]
++        if args.folder is None:
++            # Fail before loading a model or reading the source data in strict mode.
++            guard_model_lineages(args._reader_lineages,
++                source_identity(args.input_zarr,args.source_scroll,args.source_segment), args.provenance_policy)
+     configured = configure_model(args)
++    if args.provenance_policy != 'off':
++        if [sha256_file(p) for p in resolve_checkpoint_paths(args)] != [e['sha256'] for e in args._reader_lineages]:
++            raise ValueError('Checkpoint bytes changed between lineage preflight and model loading')
+     prepared_model, device = prepare_model_for_inference(
+         configured.model,
+         gpu_ids=args.gpu_ids,
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/infer_full3d_tifxyz.py b/vesuvius/src/vesuvius/ink_detection/inference/infer_full3d_tifxyz.py
+index 0c94ceb..1a237d2 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/infer_full3d_tifxyz.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/infer_full3d_tifxyz.py
+@@ -40,8 +40,8 @@ from vesuvius.ink_detection.inference.inference_runtime import (
+     resolve_amp_dtype,
+ )
+ from vesuvius.ink_detection.models.checkpoint import (
+-    config_from_checkpoint,
+-    load_checkpoint,
++    inference_config_from_checkpoint,
++    load_inference_checkpoint,
+     load_model_state,
+ )
+ from vesuvius.ink_detection.models.model import make_model
+@@ -1011,8 +1011,8 @@ def _open_shared_volume(
+ 
+ 
+ def _load_checkpoint_config(checkpoint_path: Path):
+-    payload = load_checkpoint(checkpoint_path)
+-    return payload, config_from_checkpoint(payload, source=checkpoint_path)
++    payload = load_inference_checkpoint(checkpoint_path)
++    return payload, inference_config_from_checkpoint(payload, source=checkpoint_path)
+ 
+ 
+ def _plan_from_args(args):
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/model_loading.py b/vesuvius/src/vesuvius/ink_detection/inference/model_loading.py
+new file mode 100644
+index 0000000..1c88325
+--- /dev/null
++++ b/vesuvius/src/vesuvius/ink_detection/inference/model_loading.py
+@@ -0,0 +1,117 @@
++"""Checkpoint-only flat Reader model setup; no CT or native reader import."""
++from __future__ import annotations
++from dataclasses import dataclass
++import logging
++from pathlib import Path
++from typing import Any, Mapping
++import torch
++from torch import nn
++from vesuvius.ink_detection.config import NormalizationConfig
++from vesuvius.ink_detection.models.checkpoint import load_inference_checkpoint, inference_config_from_checkpoint, select_inference_weights
++from vesuvius.ink_detection.models.model import make_model
++from vesuvius.ink_detection.inference.inference_runtime import TargetModel, resolve_amp_dtype
++LOGGER=logging.getLogger(__name__)
++
++@dataclass(frozen=True)
++class ConfiguredModel:
++    """The checkpoint-derived flat model and preprocessing contract."""
++
++    model: nn.Module
++    patch_size: int
++    input_depth: int
++    preprocessing: str
++    amp_dtype: torch.dtype | None
++
++
++def flat_preprocessing_from_config(config: NormalizationConfig) -> str:
++    """Map training normalization settings to flat-inference preprocessing."""
++
++    if config.mode == "robust_mad":
++        percentiles = (config.percentile_lower, config.percentile_upper)
++        if percentiles != (1.0, 99.0):
++            raise ValueError(
++                "Flat inference supports robust_mad only with "
++                "percentile_lower=1 and percentile_upper=99, got "
++                f"{percentiles!r}"
++            )
++        return "tifxyz_robust"
++    if config.mode == "divide":
++        if config.divisor != 255.0:
++            raise ValueError(
++                "Flat inference divide preprocessing requires divisor=255, "
++                f"got {config.divisor!r}"
++            )
++        return "divide_255"
++    raise ValueError(
++        "Flat inference does not support image_normalization mode "
++        f"{config.mode!r}"
++    )
++
++
++def load_flat_inference_state(
++    model: nn.Module, state: Mapping[str, Any]
++):
++    """Load a flat inference state permissively after uniform DDP unwrapping."""
++
++    if state and all(str(key).startswith("module.") for key in state):
++        state = {
++            str(key)[len("module.") :]: value for key, value in state.items()
++        }
++    return model.load_state_dict(state, strict=False)
++
++
++def restore_flat_state_exact(model: nn.Module, state: Mapping[str, Any], *, source: str | Path):
++    """Keep the old low-level permissive loader for explicit callers; production
++    setup must refuse partial restoration before producing any prediction."""
++    incompatibility = load_flat_inference_state(model, state)
++    if incompatibility.missing_keys or incompatibility.unexpected_keys:
++        raise ValueError(f"Incomplete model restoration for {source!s}: missing={incompatibility.missing_keys}, unexpected={incompatibility.unexpected_keys}")
++    return incompatibility
++
++
++def configure_single_model(
++    checkpoint: Path, *, amp_dtype: str
++) -> ConfiguredModel:
++    """Rebuild one strict flat model and preprocessing contract from checkpoint."""
++
++    payload = load_inference_checkpoint(checkpoint)
++    if not isinstance(payload, Mapping) or not isinstance(
++        payload.get("config"), Mapping
++    ):
++        raise ValueError(
++            f"Inference checkpoint {str(checkpoint)!r} requires a config mapping"
++        )
++    config = inference_config_from_checkpoint(payload, source=checkpoint)
++    if config.data.mode != "flat":
++        raise ValueError(
++            f"Flat inference requires checkpoint mode='flat', got {config.data.mode!r}"
++        )
++    selected_state, state = select_inference_weights(
++        payload, source=checkpoint
++    )
++    base_model = make_model(config)
++    incompatibility = restore_flat_state_exact(base_model, state, source=checkpoint)
++    LOGGER.info(
++        "Loaded %s weights from %s (missing_keys=%d unexpected_keys=%d)",
++        selected_state,
++        checkpoint,
++        len(incompatibility.missing_keys),
++        len(incompatibility.unexpected_keys),
++    )
++    base_model.eval()
++    crop_z, crop_y, crop_x = config.model.crop_size
++    if crop_y != crop_x:
++        raise ValueError(
++            f"Flat inference requires square Y/X patches, got {config.model.crop_size!r}"
++        )
++    model = TargetModel(
++        base_model,
++        input_pad_depth_to=config.model.input_pad_depth_to,
++    ).eval()
++    return ConfiguredModel(
++        model=model,
++        patch_size=crop_y,
++        input_depth=crop_z,
++        preprocessing=flat_preprocessing_from_config(config.data.normalization),
++        amp_dtype=resolve_amp_dtype(amp_dtype, payload, checkpoint),
++    )
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/preflight_model.py b/vesuvius/src/vesuvius/ink_detection/inference/preflight_model.py
+new file mode 100644
+index 0000000..7de5cca
+--- /dev/null
++++ b/vesuvius/src/vesuvius/ink_detection/inference/preflight_model.py
+@@ -0,0 +1,33 @@
++"""CPU Reader readiness receipt before allocating GPUs or opening CT data."""
++from __future__ import annotations
++import argparse,contextlib,json,pickle,sys,time
++from pathlib import Path
++from vesuvius.ink_detection.data.lineage import checkpoint_lineage,guard_model_lineages,source_identity,sha256_file
++from vesuvius.ink_detection.inference.model_loading import configure_single_model
++
++def preflight(checkpoint:Path, *, source_scroll=None, source_segment=None, policy='tag') -> dict:
++    """Separate actual checkpoint compatibility from scientific independence."""
++    start=time.monotonic()
++    ancestry=checkpoint_lineage(checkpoint)
++    identity=source_identity('local-declared-source',source_scroll,source_segment)
++    tag=guard_model_lineages([ancestry],identity,'tag')
++    report={'schema':'reader-model-preflight/v1','checkpoint_name':checkpoint.name,'checkpoint_sha256':ancestry['sha256'],'requested_policy':policy,'declared_lineage':tag,'model_compatible':False,'heldout_ready':False,'requested_use_ready':False}
++    try:
++        with contextlib.redirect_stdout(sys.stderr):
++            model=configure_single_model(checkpoint,amp_dtype='default')
++        if sha256_file(checkpoint)!=ancestry['sha256']:
++            raise ValueError('Checkpoint changed during compatibility preflight')
++        report.update(model_compatible=True,parameter_count=sum(p.numel() for p in model.model.parameters()),preprocessing=model.preprocessing,input_depth=model.input_depth,patch_size=model.patch_size,amp_dtype=str(model.amp_dtype))
++        report['heldout_ready']=bool(tag['eligible_by_declared_lineage'])
++        report['requested_use_ready']=report['model_compatible'] and (policy=='tag' or report['heldout_ready'])
++    except (OSError,ValueError,TypeError,KeyError,RuntimeError,pickle.UnpicklingError) as exc:
++        report['error']=str(exc)
++    report['elapsed_seconds']=time.monotonic()-start
++    return report
++
++def main(argv=None):
++    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('checkpoint',type=Path);parser.add_argument('--source-scroll');parser.add_argument('--source-segment');parser.add_argument('--policy',choices=['tag','heldout'],default='tag');args=parser.parse_args(argv)
++    report=preflight(args.checkpoint,source_scroll=args.source_scroll,source_segment=args.source_segment,policy=args.policy)
++    print(json.dumps(report,indent=2));return 0 if report['requested_use_ready'] else 2
++
++if __name__=='__main__':raise SystemExit(main())
+diff --git a/vesuvius/src/vesuvius/ink_detection/models/checkpoint.py b/vesuvius/src/vesuvius/ink_detection/models/checkpoint.py
+index 4fd8915..86117c3 100644
+--- a/vesuvius/src/vesuvius/ink_detection/models/checkpoint.py
++++ b/vesuvius/src/vesuvius/ink_detection/models/checkpoint.py
+@@ -9,7 +9,7 @@ from typing import Any, Mapping
+ import torch
+ from torch import nn
+ 
+-from vesuvius.ink_detection.config import InkConfig
++from vesuvius.ink_detection.config import InkConfig, InkInferenceConfig
+ 
+ 
+ def resolve_checkpoint_path(
+@@ -160,3 +160,20 @@ def config_from_checkpoint(
+             f"Checkpoint {str(source)!r} is missing required field 'config'"
+         )
+     return InkConfig.from_mapping(checkpoint["config"])
++
++
++def load_inference_checkpoint(checkpoint_path: str | Path) -> Any:
++    """Read tensor/config checkpoints for inference without unsafe pickle fallback."""
++    resolved = resolve_checkpoint_path(checkpoint_path)
++    if resolved is None or not resolved.exists():
++        raise FileNotFoundError(f"Checkpoint not found: {resolved}")
++    return torch.load(str(resolved), map_location="cpu", weights_only=True)
++
++
++def inference_config_from_checkpoint(checkpoint: Mapping[str, Any], *, source: str | Path = "<memory>") -> InkInferenceConfig:
++    """Parse model-relevant fields; leave unknown training objectives uninterpreted."""
++    if not isinstance(checkpoint, Mapping):
++        raise ValueError(f"Checkpoint {str(source)!r} must contain a mapping")
++    if "config" not in checkpoint:
++        raise KeyError(f"Checkpoint {str(source)!r} is missing required field 'config'")
++    return InkInferenceConfig.from_mapping(checkpoint["config"])
+diff --git a/vesuvius/src/vesuvius/ink_detection/models/model.py b/vesuvius/src/vesuvius/ink_detection/models/model.py
+index 2484952..6b3d469 100644
+--- a/vesuvius/src/vesuvius/ink_detection/models/model.py
++++ b/vesuvius/src/vesuvius/ink_detection/models/model.py
+@@ -7,7 +7,7 @@ from types import SimpleNamespace
+ import torch
+ from torch import nn
+ 
+-from vesuvius.ink_detection.config import InkConfig
++from vesuvius.ink_detection.config import InkConfig, InkInferenceConfig
+ from vesuvius.ink_detection.models.hybrid_3d2d import Local3DStem2DUNet
+ 
+ 
+@@ -69,7 +69,7 @@ class SliceChannel2DModel(nn.Module):
+         return self.network(image_BCZYX[:, 0])
+ 
+ 
+-def _base_build_mapping(config: InkConfig) -> dict:
++def _base_build_mapping(config: InkConfig | InkInferenceConfig) -> dict:
+     return {
+         "crop_size": list(config.model.crop_size),
+         "batch_size": config.model.batch_size,
+@@ -86,7 +86,7 @@ def _base_build_mapping(config: InkConfig) -> dict:
+     }
+ 
+ 
+-def _make_2p5d_model(config: InkConfig) -> SliceChannel2DModel:
++def _make_2p5d_model(config: InkConfig | InkInferenceConfig) -> SliceChannel2DModel:
+     input_depth = config.model.crop_size[0]
+     network_config = _base_build_mapping(config)
+     network_config["crop_size"] = list(config.model.crop_size[1:])
+@@ -116,7 +116,7 @@ def _make_2p5d_model(config: InkConfig) -> SliceChannel2DModel:
+     )
+ 
+ 
+-def _make_3d_stem_2d_model(config: InkConfig) -> Local3DStem2DUNet:
++def _make_3d_stem_2d_model(config: InkConfig | InkInferenceConfig) -> Local3DStem2DUNet:
+     input_depth = config.model.crop_size[0]
+     network_config = _base_build_mapping(config)
+     source_model_config = dict(network_config["model_config"])
+@@ -141,7 +141,7 @@ def _make_3d_stem_2d_model(config: InkConfig) -> Local3DStem2DUNet:
+     )
+ 
+ 
+-def make_model(config: InkConfig) -> nn.Module:
++def make_model(config: InkConfig | InkInferenceConfig) -> nn.Module:
+     """Construct the model selected by a validated ink configuration."""
+ 
+     model_type = config.model.model_type
+diff --git a/vesuvius/src/vesuvius/ink_detection/preprocessing/create_label_zarrs.py b/vesuvius/src/vesuvius/ink_detection/preprocessing/create_label_zarrs.py
+index fa93352..dde5383 100644
+--- a/vesuvius/src/vesuvius/ink_detection/preprocessing/create_label_zarrs.py
++++ b/vesuvius/src/vesuvius/ink_detection/preprocessing/create_label_zarrs.py
+@@ -16,6 +16,9 @@ from tqdm.auto import tqdm
+ from vc_reader.reader import ZarrWriter, create_group, ome_multiscales, write_pyramid_level
+ 
+ from vesuvius.ink_detection.data.segment import parse_label_asset_path
++from vesuvius.ink_detection.data.lineage import (
++    provenance_path, read_map_provenance, converted_label_provenance,
++)
+ from vesuvius.ink_detection.label_zarr import (
+     ARRAY_DIMENSIONS,
+     CHUNK_SHAPE,
+@@ -291,6 +294,9 @@ def convert_image(
+             "input": str(input_path),
+             "output": str(output_path),
+         }
++    source_record = (read_map_provenance(input_path) if provenance_path(input_path).exists() else None)
++    # A rewritten store cannot inherit the old metadata after conversion.
++    provenance_path(output_path).unlink(missing_ok=True)
+     downsample_mode: Literal["nearest", "mean"] = (
+         "mean" if is_composite_image(input_path) else "nearest"
+     )
+@@ -316,6 +322,11 @@ def convert_image(
+             overwrite=overwrite,
+             chunk_workers=chunk_workers,
+         )
++    if source_record is not None:
++        converted_label_provenance(output_path, source_record, {
++            "levels": levels,"downsample_mode":downsample_mode,"label_z_slice":DEFAULT_LABEL_SLICE,
++            "volume_depth":DEFAULT_DEPTH,"first_image_page_only":True,
++        })
+     return {
+         "status": "written",
+         "input": str(input_path),
+diff --git a/vesuvius/src/vesuvius/ink_detection/training/dynamic_labels.py b/vesuvius/src/vesuvius/ink_detection/training/dynamic_labels.py
+index 1741213..dfd2941 100644
+--- a/vesuvius/src/vesuvius/ink_detection/training/dynamic_labels.py
++++ b/vesuvius/src/vesuvius/ink_detection/training/dynamic_labels.py
+@@ -23,7 +23,8 @@ from vesuvius.ink_detection.inference.infer_full3d_tifxyz import (
+ )
+ from vesuvius.ink_detection.inference.inference_runtime import TargetModel
+ from vesuvius.ink_detection.models.checkpoint import (
+-    config_from_checkpoint,
++    inference_config_from_checkpoint,
++    load_inference_checkpoint,
+     load_checkpoint,
+     load_model_state,
+     select_inference_weights,
+@@ -87,8 +88,8 @@ def load_frozen_ink_model(
+     """Strictly reconstruct one frozen ink model, preferring EMA weights."""
+ 
+     source = Path(checkpoint_path)
+-    payload = load_checkpoint(source)
+-    config = config_from_checkpoint(payload, source=source)
++    payload = load_inference_checkpoint(source)
++    config = inference_config_from_checkpoint(payload, source=source)
+     model = make_model(config)
+     _, state = select_inference_weights(payload, source=source)
+     load_model_state(model, state)
+diff --git a/vesuvius/src/vesuvius/ink_detection/training/train.py b/vesuvius/src/vesuvius/ink_detection/training/train.py
+index 8de8d15..1aa34fb 100644
+--- a/vesuvius/src/vesuvius/ink_detection/training/train.py
++++ b/vesuvius/src/vesuvius/ink_detection/training/train.py
+@@ -4,7 +4,7 @@ from __future__ import annotations
+ 
+ import argparse
+ from copy import deepcopy
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ import json
+ import os
+ from pathlib import Path
+@@ -45,6 +45,10 @@ from vesuvius.ink_detection.training.visualization import (
+     central_full_3d_preview,
+ )
+ from vesuvius.utils.cli import HyphenUnderscoreParser
++from vesuvius.ink_detection.data.lineage import (
++    build_training_lineage, check_heldout_lineage, checkpoint_lineage,
++    read_map_provenance, checkpoint_with_validation_exposure, selected_label_dependencies, extend_training_lineage, map_dependencies,
++)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -54,6 +58,8 @@ class TrainingRequest:
+     config: TrainingConfig
+     checkpoint_path: Path | None
+     checkpoint: Any | None
++    reader_lineage: Mapping | None = None
++    heldout_lineage_report: Mapping | None = None
+ 
+ 
+ def stage_training_request(
+@@ -90,12 +96,51 @@ def stage_training_request(
+     checkpoint_path = resolve_checkpoint_path(
+         config.ink.checkpoint.path, config_path
+     )
++    # Record all inherited weights, declared offline label teachers, and active
++    # dynamic label teachers; no need to reopen inaccessible legacy ancestors.
++    # Incomplete ancestry remains unknown, never "unseen".
++    canonical=config.to_mapping()
++    dependencies=[]
++    if checkpoint_path is not None:
++        dependencies.append({**checkpoint_lineage(checkpoint_path), "kind":"initial_or_resumed_weights"})
++    label_checkpoints=authored.get("reader_lineage_label_checkpoints", [])
++    label_maps=authored.get("reader_lineage_label_maps", [])
++    if not isinstance(label_checkpoints,list) or not isinstance(label_maps,list):
++        raise ValueError("reader_lineage_label_checkpoints and reader_lineage_label_maps must be lists")
++    def relative(value):
++        p=Path(os.path.expanduser(str(value)))
++        return p if p.is_absolute() else config_path.parent / p
++    for value in label_checkpoints:
++        dependencies.append({**checkpoint_lineage(relative(value)), "kind":"declared_offline_label_teacher"})
++    require_unseen=authored.get("reader_lineage_require_unseen_label_maps", False)
++    if not isinstance(require_unseen,bool):raise ValueError("reader_lineage_require_unseen_label_maps must be boolean")
++    for value in label_maps:
++        # Reject hash-mismatched, stale, exposed or unknown maps if strict map
++        # ingestion was selected. Preserve ancestry for exploratory distillation.
++        record=read_map_provenance(relative(value),require_heldout=require_unseen)
++        dependencies.extend(map_dependencies(record))
++    if config.dynamic_label is not None:
++        for key in ('unet_ckpt','dino_ckpt','primary_ckpt','ensemble_ckpt'):
++            value=getattr(config.dynamic_label,key,None)
++            if value is not None:dependencies.append({**checkpoint_lineage(value),'kind':'dynamic_label_teacher'})
++    attested=authored.get("reader_lineage_sources_attested", False)
++    if not isinstance(attested,bool):raise ValueError("reader_lineage_sources_attested must be boolean")
++    # External DINO reference embeddings and explicit coordinate extra patches
++    # need independently documented provenance; conservatively withhold closure.
++    if getattr(config.dynamic_label,'ref_embedding',None) is not None or config.extra_patches.enabled or config.ink.model.pretrained_backbone is not None:
++        attested=False
++    lineage=build_training_lineage(canonical,dependencies,attested_sources=attested)
++    # Inherited/teacher runs default strict; from-scratch legacy configurations
++    # keep their current-run split check and explicitly mark unknown ancestry.
++    # Any run can request strict; opt-out warns and cannot certify metrics.
++    policy=authored.get("heldout_lineage_policy", "strict" if dependencies else "warn")
++    report=check_heldout_lineage(canonical,lineage,policy)
+     return TrainingRequest(
+         config=config,
+         checkpoint_path=checkpoint_path,
+-        checkpoint=(
+-            None if checkpoint_path is None else load_checkpoint(checkpoint_path)
+-        ),
++        checkpoint=(None if checkpoint_path is None else load_checkpoint(checkpoint_path)),
++        reader_lineage=lineage,
++        heldout_lineage_report=report,
+     )
+ 
+ 
+@@ -354,6 +399,7 @@ def build_training_checkpoint_payload(
+     ema_model,
+     wandb_module,
+     validation_metrics: Mapping | None = None,
++    reader_lineage: Mapping | None = None,
+ ) -> dict:
+     canonical = config.to_mapping()
+     run = None if wandb_module is None else wandb_module.run
+@@ -367,6 +413,8 @@ def build_training_checkpoint_payload(
+             run.id if run is not None else config.wandb_run_id
+         ),
+     }
++    if reader_lineage is not None:
++        payload["reader_lineage"] = dict(reader_lineage)
+     if validation_metrics is not None:
+         payload["validation_metrics"] = dict(validation_metrics)
+     if ema_model is not None and config.ema.save_in_checkpoint:
+@@ -468,6 +516,18 @@ def _run_training(request: TrainingRequest) -> int:
+         raise ValueError(
+             "InkDataset produced no training patches after applying supervision masking"
+         )
++    # Auto-ingest provenance from the actual selected label Zarrs (if any),
++    # including converter-preserved ancestry; do not rely solely on manual lists.
++    if request.reader_lineage is not None:
++        deps, tagged_count=selected_label_dependencies(shared_dataset.segments,
++            require_unseen=bool(canonical.get('reader_lineage_require_unseen_label_maps',False)))
++        if deps:
++            updated=extend_training_lineage(request.reader_lineage,deps)
++            # Automatically discovered label-teacher ancestry also triggers the
++            # inherited-model strict default; explicit warn remains available.
++            checked=check_heldout_lineage(canonical,updated,canonical.get('heldout_lineage_policy','strict'))
++            checked['selected_label_assets_with_provenance']=tagged_count
++            request=replace(request,reader_lineage=updated,heldout_lineage_report=checked)
+     if has_heldout_validation(dataset_config):
+         heldout_report = assert_heldout_isolated(
+             shared_dataset.training_patches,
+@@ -475,6 +535,7 @@ def _run_training(request: TrainingRequest) -> int:
+             dataset_config,
+             shared_dataset.segments,
+         )
++        heldout_report["reader_ancestry"] = request.heldout_lineage_report
+         accelerator.print(
+             "heldout_validation=" + json.dumps(heldout_report, sort_keys=True),
+             flush=True,
+@@ -734,6 +795,8 @@ def _run_training(request: TrainingRequest) -> int:
+             ema_model=ema_model,
+             wandb_module=wandb_module,
+             validation_metrics=validation_metrics,
++            reader_lineage=(None if request.reader_lineage is None else
++                checkpoint_with_validation_exposure(request.reader_lineage, canonical)),
+         )
+         torch.save(
+             payload,
+@@ -1205,6 +1268,8 @@ def _run_training(request: TrainingRequest) -> int:
+                     "val_batches": int(num_val_batches),
+                     "learning_rate": float(optimizer.param_groups[0]["lr"]),
+                 }
++                if request.heldout_lineage_report is not None:
++                    record['reader_heldout_lineage'] = dict(request.heldout_lineage_report)
+                 append_validation_metrics(
+                     config.out_dir / "validation_metrics.jsonl", record
+                 )
+diff --git a/vesuvius/tests/ink_detection/test_heldout_validation.py b/vesuvius/tests/ink_detection/test_heldout_validation.py
+index 9247495..be76ae2 100644
+--- a/vesuvius/tests/ink_detection/test_heldout_validation.py
++++ b/vesuvius/tests/ink_detection/test_heldout_validation.py
+@@ -363,3 +363,8 @@ def test_real_training_entry_validates_only_on_the_heldout_dataset(
+         if line.strip()
+     ]
+     assert records and all(np.isfinite(record["val_loss"]) for record in records)
++    assert all(not record["reader_heldout_lineage"]["eligible_by_declared_lineage"] for record in records)
++    assert "reader_ancestry" in report
++    checkpoints=list((tmp_path / "output").glob("*.pth"))
++    assert checkpoints
++    assert "reader_lineage" in torch.load(checkpoints[0],map_location="cpu",weights_only=True)
+diff --git a/vesuvius/tests/ink_detection/test_reader_lineage.py b/vesuvius/tests/ink_detection/test_reader_lineage.py
+new file mode 100644
+index 0000000..0caac15
+--- /dev/null
++++ b/vesuvius/tests/ink_detection/test_reader_lineage.py
+@@ -0,0 +1,143 @@
++"""Reader Guard provenance and inherited heldout regression controls."""
++import json,pytest
++from vesuvius.ink_detection.data.lineage import *
++
++def cfg(train='PHerc0139',val=None):
++ d={'datasets':[{'sampling_scroll':train,'segments':['20250925212701','20250902170441--4_b2'],'split':'train'}]}
++ if val:d['datasets'].append({'sampling_scroll':val,'segments':['x'],'split':'validation'})
++ return d
++
++def dep(c,complete=True,kind='weights'):
++ return {'sha256':'a'*64,'lineage':build_training_lineage(c,[],attested_sources=complete),'kind':kind}
++
++def test_scroll_canonicalization_and_distinct_fragments():
++ assert scroll_key('PHerc. 139')=='0139';assert scroll_key('139')=='0139';assert scroll_key('PHerc0500P2')=='0500p2';assert scroll_key('PHerc0500P1')!='0500p2';assert scroll_key('PHercParis4')=='paris4';assert scroll_key('not_a_scroll') is None
++
++def test_identity_path_and_conflicting_declaration():
++ x=source_identity('https://example.test/PHerc0139/segments/20250925212701/surface-volumes/a.zarr')
++ assert x['scroll']=='0139' and x['segment']=='20250925212701'
++ with pytest.raises(ValueError,match='conflicts'):source_identity('https://example.test/PHerc0139/segments/x/a.zarr','0814')
++ assert source_identity('/local/crop.zarr','PHerc0814','s')['identity_source']=='caller_declaration'
++ assert source_identity('/local/crop.zarr')['scroll'] is None
++
++def test_legacy_config_exposure_and_unknown_ancestry():
++ line=extract_lineage({'config':cfg()});assert not line['complete']
++ assert exposure_status(line,{'scroll':'0139','segment':'20250925212701'})=='declared_training_segment'
++ assert exposure_status(line,{'scroll':'0139','segment':'20250925212701-auto_grown_20250925212701145'})=='possible_training_alias'
++ assert exposure_status(line,{'scroll':'0139','segment':'20250902170441--5_b2'})=='declared_training_scroll'
++ assert exposure_status(line,{'scroll':'0841','segment':'x'})=='unlisted_incomplete_lineage'
++
++def test_current_split_only_would_miss_parent_exposure():
++ c=cfg('PHerc0814','139');line=build_training_lineage(c,[dep(cfg())],attested_sources=True)
++ assert line['complete']
++ with pytest.raises(ValueError,match='ancestry'):check_heldout_lineage(c,line,'strict')
++ assert not check_heldout_lineage(c,line,'warn')['eligible_by_declared_lineage']
++
++def test_validation_selection_not_future_heldout():
++ c=cfg('0139','0841');before=build_training_lineage(c,[],attested_sources=True);assert check_heldout_lineage(c,before)['eligible_by_declared_lineage']
++ after=checkpoint_with_validation_exposure(before,c);assert exposure_status(after,{'scroll':'0841','segment':'x'})=='declared_model_selection_scroll'
++ later=cfg('0814','0841');child=build_training_lineage(later,[{'sha256':'b'*64,'lineage':after}],attested_sources=True)
++ with pytest.raises(ValueError):check_heldout_lineage(later,child)
++
++def test_heldout_eligible_only_complete_ancestry():
++ c=cfg('0814','0841');line=build_training_lineage(c,[dep(cfg())],attested_sources=True)
++ assert check_heldout_lineage(c,line)['eligible_by_declared_lineage']
++ incomplete=build_training_lineage(c,[dep(cfg(),False)],attested_sources=True)
++ assert not incomplete['complete']
++ with pytest.raises(ValueError):check_heldout_lineage(c,incomplete)
++
++def test_teacher_blocks_heldout_even_if_parent_clean():
++ c=cfg('0814','0841');line=build_training_lineage(c,[dep(cfg()),dep(cfg('0841'),kind='dynamic_label_teacher')],attested_sources=True)
++ with pytest.raises(ValueError):check_heldout_lineage(c,line)
++
++def test_unlabeled_data_is_exposure():
++ c=cfg();c['unlabeled_datasets']=[{'sampling_scroll':'0841','segments':[]}];line=build_training_lineage(c,[],attested_sources=True)
++ assert exposure_status(line,{'scroll':'0841','segment':'new'})=='declared_training_scroll'
++
++def test_ensemble_gate_requires_all_members():
++ identity={'scroll':'0841','segment':'s'}
++ assert guard_model_lineages([dep(cfg())],identity,'heldout')['eligible_by_declared_lineage']
++ with pytest.raises(ValueError):guard_model_lineages([dep(cfg()),dep(cfg('0841'))],identity,'heldout')
++ assert not guard_model_lineages([dep(cfg(),False)],identity,'tag')['eligible_by_declared_lineage']
++
++def test_contradictory_stored_parent_incomplete():
++ c=cfg();line=build_training_lineage(c,[],attested_sources=True);c['checkpoint']='unrecorded-parent.pth';x=extract_lineage({'config':c,'reader_lineage':line});assert not x['complete'];assert 'declared_parent_missing_from_lineage' in x['unknown']
++
++def test_transitive_lineage_saved_and_restored():
++ parent=dep(cfg());c=cfg('0814');c['checkpoint']='parent.pth';line=build_training_lineage(c,[{**parent,'kind':'initial_or_resumed_weights'}],attested_sources=True)
++ restored=extract_lineage({'config':c,'reader_lineage':line});assert restored['complete'];assert {r['scroll'] for r in restored['exposures']}=={'0139','0814'}
++
++def test_map_binding_and_stale_rejection(tmp_path):
++ out=tmp_path/'map.tif';out.write_bytes(b'actual image byte fixture');dec=guard_model_lineages([dep(cfg())],{'scroll':'0841','segment':'x'},'heldout')
++ write_map_provenance(out,dec,{'direction':'forward'});assert read_map_provenance(out,require_heldout=True)['decision']['eligible_by_declared_lineage']
++ out.write_bytes(b'replaced image');
++ with pytest.raises(ValueError,match='stale'):read_map_provenance(out)
++
++def test_exposed_and_unknown_pseudo_map_rejected(tmp_path):
++ out=tmp_path/'map.tif';out.write_bytes(b'fixture')
++ for identity,line in [({'scroll':'0139','segment':'x'},dep(cfg())),({'scroll':'0841','segment':'x'},dep(cfg(),False))]:
++  write_map_provenance(out,guard_model_lineages([line],identity,'tag'),{})
++  assert not read_map_provenance(out)['decision']['eligible_by_declared_lineage']
++  with pytest.raises(ValueError,match='not eligible'):read_map_provenance(out,require_heldout=True)
++
++def test_tampered_sidecar_verdict_is_not_trusted(tmp_path):
++ out=tmp_path/'map.tif';out.write_bytes(b'fixture');dec=guard_model_lineages([dep(cfg(),False)],{'scroll':'0841','segment':'x'},'tag');write_map_provenance(out,dec,{})
++ p=provenance_path(out);d=json.loads(p.read_text());d['decision']['eligible_by_declared_lineage']=True;p.write_text(json.dumps(d))
++ with pytest.raises(ValueError,match='Inconsistent'):read_map_provenance(out,require_heldout=True)
++
++def _training_config(base, tmp_path, train='0814', held='0139'):
++    from .helpers import config_mapping
++    c=config_mapping('vesuvius_unet_3d_stem_2d',depth=4,side=16)
++    c.update({'num_iterations':2,'seed':1,'out_dir':str(tmp_path/'out'), 'batch_size':1,'learning_rate':.01,'loss':{'name':'bce_dice'},'optimizer':'adamw','scheduler':'cosine_annealing','datasets':[{'segments_path':str(tmp_path/'train'),'volume_scale':0,'sampling_scroll':train,'segments':['train']},{'segments_path':str(tmp_path/'val'),'volume_scale':0,'sampling_scroll':held,'segments':['val'],'split':'validation'}],'reader_lineage_sources_attested':True})
++    if base:c['checkpoint']=str(base);c['weights_only']=True
++    return c
++
++def test_stage_training_actual_entry_blocks_parent(tmp_path):
++    import torch
++    from vesuvius.ink_detection.training.train import stage_training_request
++    from .test_training_numerics import _training_mapping
++    parent=tmp_path/'parent.pth';torch.save({'model':{},'config':cfg()},parent)
++    c=_training_mapping();c.update({'checkpoint':str(parent),'weights_only':True,'out_dir':str(tmp_path/'out'),'datasets':[{'segments_path':str(tmp_path/'a'),'volume_scale':0,'sampling_scroll':'0814','segments':['a']},{'segments_path':str(tmp_path/'b'),'volume_scale':0,'sampling_scroll':'0139','segments':['b'],'split':'validation'}],'reader_lineage_sources_attested':True})
++    path=tmp_path/'train.json';path.write_text(json.dumps(c))
++    with pytest.raises(ValueError,match='held-out validation cannot be certified'):stage_training_request(path)
++    c['heldout_lineage_policy']='warn';path.write_text(json.dumps(c));r=stage_training_request(path)
++    assert r.checkpoint is not None and not r.heldout_lineage_report['eligible_by_declared_lineage']
++
++def test_stage_training_actual_entry_rejects_exposed_pseudo_map(tmp_path):
++    from vesuvius.ink_detection.training.train import stage_training_request
++    from .test_training_numerics import _training_mapping
++    f=tmp_path/'map.tif';f.write_bytes(b'fixture');write_map_provenance(f,guard_model_lineages([dep(cfg())],{'scroll':'0139','segment':'x'},'tag'),{})
++    c=_training_mapping();c.update({'out_dir':str(tmp_path/'out'),'reader_lineage_label_maps':[str(f)],'reader_lineage_require_unseen_label_maps':True});path=tmp_path/'train.json';path.write_text(json.dumps(c))
++    with pytest.raises(ValueError,match='not eligible'):stage_training_request(path)
++
++def test_stage_training_scratch_strict_allows_declared_disjoint_sources(tmp_path):
++    from vesuvius.ink_detection.training.train import stage_training_request
++    from .test_training_numerics import _training_mapping
++    c=_training_mapping();c.update({'out_dir':str(tmp_path/'out'),'datasets':[{'segments_path':str(tmp_path/'a'),'volume_scale':0,'sampling_scroll':'0814','segments':['a']},{'segments_path':str(tmp_path/'b'),'volume_scale':0,'sampling_scroll':'0841','segments':['b'],'split':'validation'}],'reader_lineage_sources_attested':True,'heldout_lineage_policy':'strict'});path=tmp_path/'train.json';path.write_text(json.dumps(c));r=stage_training_request(path)
++    assert r.reader_lineage['complete'] and r.heldout_lineage_report['eligible_by_declared_lineage']
++
++def test_actual_label_converter_preserves_provenance_and_asset_integrity(tmp_path):
++    import tifffile,numpy as np
++    from types import SimpleNamespace
++    from vc_reader.reader import open_group
++    from vesuvius.ink_detection.preprocessing.create_label_zarrs import convert_image
++    f=tmp_path/'s_inklabels.tif';img=np.arange(128,dtype=np.uint8).reshape((8,16));tifffile.imwrite(f,img)
++    ident={'scroll':'0139','segment':'s'};decision=guard_model_lineages([dep(cfg())],ident,'tag');write_map_provenance(f,decision,{})
++    out=convert_image(f,levels=2);zp=Path(out['output']);assert zp.is_dir()
++    r=read_map_provenance(zp);assert r['contract']['source_map_sha256']==sha256_file(f)
++    a=open_group(zp)['0'];np.testing.assert_array_equal(a[32],img)
++    seg=SimpleNamespace(inklabels=zp, source=SimpleNamespace(split='train',sampling_scroll='0139'),segment_name='s')
++    with pytest.raises(ValueError,match='not eligible'):selected_label_dependencies([seg],require_unseen=True)
++    deps,n=selected_label_dependencies([seg]);assert n==1 and len(deps)==2
++    # Alter one actual stored byte; stale derived asset must fail closed.
++    raw=next(x for x in zp.rglob('*') if x.is_file() and not x.name.startswith('.'))
++    raw.write_bytes(raw.read_bytes()+b'x')
++    with pytest.raises(ValueError,match='stale'):read_map_provenance(zp)
++
++def test_actual_converter_overwrite_invalidates_old_tag(tmp_path):
++    import tifffile,numpy as np
++    from vesuvius.ink_detection.preprocessing.create_label_zarrs import convert_image
++    f=tmp_path/'s_inklabels.tif';tifffile.imwrite(f,np.ones((8,8),np.uint8));write_map_provenance(f,guard_model_lineages([dep(cfg())],{'scroll':'0841','segment':'s'},'tag'),{})
++    zp=Path(convert_image(f,levels=1)['output']);assert provenance_path(zp).exists()
++    provenance_path(f).unlink();tifffile.imwrite(f,np.zeros((8,8),np.uint8));convert_image(f,levels=1,overwrite=True)
++    assert not provenance_path(zp).exists()
+diff --git a/vesuvius/tests/ink_detection/test_reader_preflight.py b/vesuvius/tests/ink_detection/test_reader_preflight.py
+new file mode 100644
+index 0000000..4e1d7b0
+--- /dev/null
++++ b/vesuvius/tests/ink_detection/test_reader_preflight.py
+@@ -0,0 +1,45 @@
++"""Inference configuration compatibility must not alter training semantics."""
++import copy,pickle
++import pytest,torch
++from torch import nn
++from vesuvius.ink_detection.config import InkConfig,InkInferenceConfig,TrainingConfig,resolve_training_mapping
++from vesuvius.ink_detection.models.checkpoint import inference_config_from_checkpoint,load_inference_checkpoint
++from vesuvius.ink_detection.inference.model_loading import restore_flat_state_exact
++from .helpers import config_mapping
++
++class BenignMetadata:
++    value=1
++
++def test_training_loss_is_never_replaced_or_interpreted_by_inference():
++    cfg=config_mapping();cfg['num_iterations']=1;cfg['seed']=1;cfg['out_dir']='output';cfg['loss']={'terms':[{'name':'BrierNNPULoss','alpha':6.42}]};original=copy.deepcopy(cfg)
++    view=InkInferenceConfig.from_mapping(cfg)
++    assert view.to_mapping()==original and cfg==original and not hasattr(view,'loss')
++    assert pickle.loads(pickle.dumps(view)).to_mapping()==cfg
++    with pytest.raises(ValueError,match='BrierNNPULoss'):InkConfig.from_mapping(cfg)
++    with pytest.raises(ValueError,match='BrierNNPULoss'):TrainingConfig.from_mapping(resolve_training_mapping(cfg))
++
++@pytest.mark.parametrize('bad',[{'targets':{}},{'targets':{'nonink':{}}},{'model_type':'unknown_architecture'},{'model_config':{'guide_backbone':'invalid'}},{'model_config':{'pretrained_backbone':'vit_small','pretrained_backbone_config_path':'invalid-path'}}])
++def test_architecture_and_target_still_strict(bad):
++    cfg=config_mapping();cfg.update(bad)
++    with pytest.raises((ValueError,TypeError)):InkInferenceConfig.from_mapping(cfg)
++
++def test_exact_old_model_view():
++    cfg=config_mapping();a=InkConfig.from_mapping(cfg);b=InkInferenceConfig.from_mapping(cfg)
++    assert a.model==b.model and a.data==b.data and a.targets==b.targets and a.to_mapping()==b.to_mapping()
++
++def test_inference_metadata_checkpoint_boundary():
++    with pytest.raises(KeyError):inference_config_from_checkpoint({'model':{}})
++    with pytest.raises(ValueError):inference_config_from_checkpoint([])
++
++def test_no_partial_or_mixed_ddp_restore():
++    m=nn.Linear(2,1);state=m.state_dict();restore_flat_state_exact(m,state,source='complete')
++    with pytest.raises(ValueError,match='Incomplete'):restore_flat_state_exact(m,{'weight':state['weight']},source='missing')
++    with pytest.raises(ValueError,match='Incomplete'):restore_flat_state_exact(m,dict(state,unrecognized=torch.ones(1)),source='extra')
++    with pytest.raises(ValueError,match='Incomplete'):restore_flat_state_exact(m,{'module.weight':state['weight'],'bias':state['bias']},source='mixed')
++    with pytest.raises(RuntimeError,match='size mismatch'):restore_flat_state_exact(m,{'weight':torch.ones(1),'bias':state['bias']},source='shape')
++    restore_flat_state_exact(m,{'module.'+k:v for k,v in state.items()},source='all_ddp')
++
++def test_safe_checkpoint_no_unrestricted_pickle(tmp_path):
++    p=tmp_path/'safecp.pth';torch.save({'model':{'weight':torch.ones(1)},'config':config_mapping()},p);assert 'model' in load_inference_checkpoint(p)
++    q=tmp_path/'unrecognized_metadata.pth';torch.save({'metadata':BenignMetadata()},q)
++    with pytest.raises(Exception,match='Weights only load failed|WeightsUnpickler'):load_inference_checkpoint(q)

@@ -1,0 +1,244 @@
+[
+  {
+    "model": "v4",
+    "paper": "PHerc0814",
+    "segment": "20250925212701-auto_grown_20250925212701145",
+    "source_ct_sha256": "00026d5f2ecaf196369bf301fac1306b59657564225e57861b80fdcc397efc21",
+    "source_origin": [
+      0,
+      1920,
+      3072
+    ],
+    "input_shape": [
+      28,
+      384,
+      384
+    ],
+    "output_shape": [
+      384,
+      384
+    ],
+    "exact_matching_pixels": 147456,
+    "tiff_bytes_identical": true,
+    "pixels_mismatch": 0,
+    "tag_status": "possible_training_alias",
+    "tiff_sha256": "a8c23700e487d0e2b94cbce3f068dd1c22396c378bce739db527f0c3e921fab7",
+    "strict_error": "Cannot certify held-out-only inference from recorded lineage: ['possible_training_alias']",
+    "strict_seconds": 0.4758836060000249,
+    "strict_map_rejected": true,
+    "duration_seconds": {
+      "off": 8.796217829000057,
+      "tag": 4.516959775000032
+    },
+    "nonzero_pixels": 147456,
+    "native_reader_module": "<native-build-root>/native-install/vc_reader/__init__.py"
+  },
+  {
+    "model": "v4",
+    "paper": "PHerc0009B",
+    "segment": "20250511200236",
+    "source_ct_sha256": "6a19b304f3cb791a52d27ccb4b9df9f26302deab55ad0c4d44687f0c1286aaa3",
+    "source_origin": [
+      0,
+      1920,
+      1920
+    ],
+    "input_shape": [
+      31,
+      384,
+      384
+    ],
+    "output_shape": [
+      384,
+      384
+    ],
+    "exact_matching_pixels": 147456,
+    "tiff_bytes_identical": true,
+    "pixels_mismatch": 0,
+    "tag_status": "declared_training_segment",
+    "tiff_sha256": "658000db5607bebfb2e89ec48f6ef4a72dd6e34af882b98d4efa63dd62c7be11",
+    "strict_error": "Cannot certify held-out-only inference from recorded lineage: ['declared_training_segment']",
+    "strict_seconds": 0.30774428300003365,
+    "strict_map_rejected": true,
+    "duration_seconds": {
+      "off": 2.4124830219999467,
+      "tag": 2.722012161000066
+    },
+    "nonzero_pixels": 147456,
+    "native_reader_module": "<native-build-root>/native-install/vc_reader/__init__.py"
+  },
+  {
+    "model": "v4",
+    "paper": "PHerc0343P",
+    "segment": "20250902170441--4_b2",
+    "source_ct_sha256": "a6709ad21603cd2166a1ad67ad93313e26e4064a4c842ac00bc35a22a19f2f72",
+    "source_origin": [
+      0,
+      1536,
+      1152
+    ],
+    "input_shape": [
+      31,
+      384,
+      384
+    ],
+    "output_shape": [
+      384,
+      384
+    ],
+    "exact_matching_pixels": 147456,
+    "tiff_bytes_identical": true,
+    "pixels_mismatch": 0,
+    "tag_status": "declared_training_segment",
+    "tiff_sha256": "9d8638f1e6f33e9cdd0b1d65e9780d9ed87005246f16dc2a836483d33bd4ad9f",
+    "strict_error": "Cannot certify held-out-only inference from recorded lineage: ['declared_training_segment']",
+    "strict_seconds": 0.20816288100002112,
+    "strict_map_rejected": true,
+    "duration_seconds": {
+      "off": 2.4680936510000038,
+      "tag": 2.981791590999933
+    },
+    "nonzero_pixels": 147456,
+    "native_reader_module": "<native-build-root>/native-install/vc_reader/__init__.py"
+  },
+  {
+    "model": "v4",
+    "paper": "PHerc0841",
+    "segment": "20260220213127-w00",
+    "source_ct_sha256": "7ce03db3f8b59f8250d1ca8043e0baf33b4f376db1a043f5283340e482bad50e",
+    "source_origin": [
+      0,
+      1920,
+      2304
+    ],
+    "input_shape": [
+      28,
+      384,
+      384
+    ],
+    "output_shape": [
+      384,
+      384
+    ],
+    "exact_matching_pixels": 147456,
+    "tiff_bytes_identical": true,
+    "pixels_mismatch": 0,
+    "tag_status": "unlisted_incomplete_lineage",
+    "tiff_sha256": "b4f2842bcbcdca5affec0390b25630f0561404cdd3ef7d58f311193f1219327b",
+    "strict_error": "Cannot certify held-out-only inference from recorded lineage: ['unlisted_incomplete_lineage']",
+    "strict_seconds": 0.2047580979999566,
+    "strict_map_rejected": true,
+    "duration_seconds": {
+      "off": 2.5764358830000447,
+      "tag": 2.7715889329999754
+    },
+    "nonzero_pixels": 147456,
+    "native_reader_module": "<native-build-root>/native-install/vc_reader/__init__.py"
+  },
+  {
+    "model": "v4",
+    "paper": "PHerc0800",
+    "segment": "20251028220955-auto_grown_20251028220955262",
+    "source_ct_sha256": "612c3332feaf8103f832f808bdcf48880d969f7fd09f1b2026e1cee384222536",
+    "source_origin": [
+      0,
+      768,
+      768
+    ],
+    "input_shape": [
+      31,
+      384,
+      384
+    ],
+    "output_shape": [
+      384,
+      384
+    ],
+    "exact_matching_pixels": 147456,
+    "tiff_bytes_identical": true,
+    "pixels_mismatch": 0,
+    "tag_status": "unlisted_incomplete_lineage",
+    "tiff_sha256": "8d32a6e68e183fdabea2ce31b3a622f2296b32c36be8a566e2533762a3dff1b4",
+    "strict_error": "Cannot certify held-out-only inference from recorded lineage: ['unlisted_incomplete_lineage']",
+    "strict_seconds": 0.22064836300000934,
+    "strict_map_rejected": true,
+    "duration_seconds": {
+      "off": 2.5236019159999614,
+      "tag": 3.3336322949999158
+    },
+    "nonzero_pixels": 147456,
+    "native_reader_module": "<native-build-root>/native-install/vc_reader/__init__.py"
+  },
+  {
+    "model": "v3",
+    "paper": "PHerc0814",
+    "segment": "20250925212701-auto_grown_20250925212701145",
+    "source_ct_sha256": "00026d5f2ecaf196369bf301fac1306b59657564225e57861b80fdcc397efc21",
+    "source_origin": [
+      0,
+      1920,
+      3072
+    ],
+    "input_shape": [
+      28,
+      384,
+      384
+    ],
+    "output_shape": [
+      384,
+      384
+    ],
+    "exact_matching_pixels": 147456,
+    "tiff_bytes_identical": true,
+    "pixels_mismatch": 0,
+    "tag_status": "possible_training_alias",
+    "tiff_sha256": "b450f5bc068f98d552141d1847ef4afcf3f8e49383f2554dca02aa1130cf87cc",
+    "strict_error": "Cannot certify held-out-only inference from recorded lineage: ['possible_training_alias']",
+    "strict_seconds": 0.218101344000047,
+    "strict_map_rejected": true,
+    "duration_seconds": {
+      "off": 3.475706080000009,
+      "tag": 3.207852306999939
+    },
+    "nonzero_pixels": 147456,
+    "native_reader_module": "<native-build-root>/native-install/vc_reader/__init__.py",
+    "archived_v1_tiff_sha256": "b450f5bc068f98d552141d1847ef4afcf3f8e49383f2554dca02aa1130cf87cc",
+    "same_tiff_as_v1": true
+  },
+  {
+    "model": "v3",
+    "paper": "PHerc0009B",
+    "segment": "20250511200236",
+    "source_ct_sha256": "6a19b304f3cb791a52d27ccb4b9df9f26302deab55ad0c4d44687f0c1286aaa3",
+    "source_origin": [
+      0,
+      1920,
+      1920
+    ],
+    "input_shape": [
+      31,
+      384,
+      384
+    ],
+    "output_shape": [
+      384,
+      384
+    ],
+    "exact_matching_pixels": 147456,
+    "tiff_bytes_identical": true,
+    "pixels_mismatch": 0,
+    "tag_status": "declared_training_segment",
+    "tiff_sha256": "d0cd6485ea342c5fb09b72c829ab4c5634e17354268907b48d96003aebede3a0",
+    "strict_error": "Cannot certify held-out-only inference from recorded lineage: ['declared_training_segment']",
+    "strict_seconds": 0.2340687580000349,
+    "strict_map_rejected": true,
+    "duration_seconds": {
+      "off": 3.039307067999971,
+      "tag": 4.575679537999918
+    },
+    "nonzero_pixels": 147456,
+    "native_reader_module": "<native-build-root>/native-install/vc_reader/__init__.py",
+    "archived_v1_tiff_sha256": "d0cd6485ea342c5fb09b72c829ab4c5634e17354268907b48d96003aebede3a0",
+    "same_tiff_as_v1": true
+  }
+]

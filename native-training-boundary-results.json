@@ -1,0 +1,6 @@
+{
+  "actual_stage_training_request_rejected": true,
+  "reason": "Unsupported loss term 'BrierNNPULoss'; supported: LabelSmoothedDCAndBCELoss",
+  "seconds": 0.0019697919999543956,
+  "optimizer_created": false
+}

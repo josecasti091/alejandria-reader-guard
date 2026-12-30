@@ -1,0 +1,50 @@
+{
+  "source": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0306B/segments/20261028110559-w074own_touchup_V5Rc/surface-volumes/8.64um-1.2m-116keV-volume-20250521133212.zarr/0",
+  "model_sha256": "d3bf96b910916d0a9653aaaf11d6033cbc17b3db32c0130a56084917fab8fecb",
+  "source_ct_sha256": "e770f27bd1f8895ff4a43cf096dda9ae3df81457f6950477050ac4ff59bb7628",
+  "origin_zyx": [
+    0,
+    2048,
+    3456
+  ],
+  "input_shape": [
+    31,
+    384,
+    384
+  ],
+  "output_shape": [
+    384,
+    384
+  ],
+  "actual_native_cli": "vesuvius.ink_detection.inference.infer.main",
+  "native_module": "__init__.py",
+  "declared_training_scrolls": [
+    "0009b",
+    "0139",
+    "0172",
+    "0343p",
+    "0500p2",
+    "0814",
+    "1667",
+    "paris4"
+  ],
+  "unknown_reasons": [
+    "legacy_checkpoint_no_transitive_lineage"
+  ],
+  "model_direct_unseen_author_stated": true,
+  "transitive_teacher_and_selection_independence_verified": false,
+  "tag_status": "unlisted_incomplete_lineage",
+  "strict_error": "Cannot certify held-out-only inference from recorded lineage: ['unlisted_incomplete_lineage']",
+  "strict_refusal_no_artifact": true,
+  "strict_map_error": "Map not eligible for held-out-only use",
+  "strict_seconds": 0.24151737900001535,
+  "tag_off_tiff_bytes_identical": true,
+  "exact_matching_pixels": 147456,
+  "tiff_sha256": "d341f3b007e95cf0e96201ff662a5fd7f105b2f38459789931fbf20224b9538a",
+  "times_seconds": {
+    "tag": 8.256130071999905,
+    "off": 3.3974102119999543
+  },
+  "not_accuracy_validation": true,
+  "not_ink_discovery": true
+}

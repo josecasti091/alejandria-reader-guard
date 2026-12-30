@@ -1,0 +1,24 @@
+[
+  {
+    "paper": "PHerc0814",
+    "exact_label_pixels": 147456,
+    "tag_source_sha256": "a8c23700e487d0e2b94cbce3f068dd1c22396c378bce739db527f0c3e921fab7",
+    "label_zarr_tree_sha256": "68ddd2b975045b9ae354145ef68bfc4281e13b0711f3ed2dfd2e6cb3c6e39a4a",
+    "selected_by_official_gather_segments": true,
+    "strict_selected_pseudolabel_blocked": true,
+    "reason": "Map not eligible for held-out-only use",
+    "teacher_dependencies": 2,
+    "map_status": "possible_training_alias"
+  },
+  {
+    "paper": "PHerc0009B",
+    "exact_label_pixels": 147456,
+    "tag_source_sha256": "658000db5607bebfb2e89ec48f6ef4a72dd6e34af882b98d4efa63dd62c7be11",
+    "label_zarr_tree_sha256": "9377a83b9f6ebfcda0fa09f33bb5cd953556bc5222f956884b336733e96a4b9e",
+    "selected_by_official_gather_segments": true,
+    "strict_selected_pseudolabel_blocked": true,
+    "reason": "Map not eligible for held-out-only use",
+    "teacher_dependencies": 2,
+    "map_status": "declared_training_segment"
+  }
+]
